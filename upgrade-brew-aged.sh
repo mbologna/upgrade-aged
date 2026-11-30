@@ -179,6 +179,19 @@ fetch_raw() {
   [[ $RAW_BODY != $'\x1f' ]]
 }
 
+# Downloads what installing the staged aged file $2 (a cask when $3 is set)
+# will need, so a download that fails does so before the installed version
+# is uninstalled: an install that fails after it leaves nothing but the
+# unaged latest to restore. Prints an error and returns 1 on failure; does
+# nothing under --dry-run.
+fetch_aged() {
+  local label="$1" name="$2" is_cask="$3"
+  ((DRY_RUN)) && return 0
+  brew fetch ${is_cask:+--cask} "${AGED_TAP_NAME}/${name}" </dev/null >/dev/null 2>&1 && return 0
+  _err "$label: could not download the aged version, skipping fallback"
+  return 1
+}
+
 # Sets VERSION_AGE to the age in days of version $4, the latest, from the
 # commits-JSON blob $3 for file $2 of repository $1: the age of the oldest
 # commit in the blob that still carries it. Bottle rebuilds and metadata
@@ -460,6 +473,15 @@ upgrade_if_aged() {
   IFS=$'\x1f' read -r tap ruby_path installed_version latest_version bundle_version < <(brew_meta <<<"$json")
   [[ -z $is_cask ]] && installed_version=$(installed_formula_version "$pkg")
 
+  # --require-sha in HOMEBREW_CASK_OPTS refuses a cask without a checksum
+  # (sha256 :no_check), so its upgrade could only fail: warn and move on.
+  if [[ -n $is_cask && " ${HOMEBREW_CASK_OPTS:-} " == *" --require-sha "* &&
+    $(jq -r '.casks[0].sha256 // ""' <<<"$json") == no_check ]]; then
+    _warn "$label: no checksum (sha256 :no_check), and HOMEBREW_CASK_OPTS has --require-sha — skipping"
+    ((_WARNED++))
+    return
+  fi
+
   local repo
   repo=$(tap_to_repo "$tap")
   if [[ -z $repo || -z $ruby_path ]]; then
@@ -648,6 +670,11 @@ upgrade_if_aged() {
       ((_SKIPPED++))
       return
     fi
+    fetch_aged "$label" "$formula_name" "" || {
+      rm -f "$tap_file"
+      ((_FAILED++))
+      return
+    }
     if ((DRY_RUN)); then
       _info "[dry-run] would run: brew uninstall --ignore-dependencies --force $pkg" "   "
     else
@@ -683,6 +710,12 @@ upgrade_if_aged() {
     return
   fi
 
+  if [[ -n $is_cask ]] && ! fetch_aged "$label" "$formula_name" cask; then
+    rm -f "$tap_file"
+    ((_FAILED++))
+    return
+  fi
+
   _info "$label: installing v${aged_version} (${aged_age_days}d old)"
   # Casks need --force: the same token is already installed (from another
   # tap), and Homebrew otherwise refuses to install over it.
@@ -695,6 +728,8 @@ upgrade_if_aged() {
     _err "$label: fallback install failed"
     ((_FAILED++))
     # Restore the latest version so the package isn't left missing/broken.
+    # The aged file loaded and downloaded beforehand, so this is left for an
+    # install that fails for another reason, such as a source build.
     if [[ -z $is_cask ]]; then
       brew install "$pkg" </dev/null 2>/dev/null && {
         _ok "$label: restored latest from homebrew/core" "   "

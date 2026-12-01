@@ -97,6 +97,7 @@ declare -A _DRY_UNPINNED=() # formulas unpin_if_aged would unpin, in --dry-run
 declare -A _RELINKED=()     # dependents already reinstalled this run, by relink_dependents (dedup)
 declare -A _CVE=()          # OSV answers by pkg@version, so no package is queried twice
 declare -A _RAW=()          # formula files by repo/sha/path, so no file is fetched twice
+declare -A _BROKEN=()       # installed formulas missing a library, by scan_broken_linkage: the libraries
 declare -i _UPGRADED=0 _CVE_BYPASSED=0 _FALLBACK_INSTALLED=0 _UNPINNED=0 _SKIPPED=0 _WARNED=0 _FAILED=0
 
 setup_aged_tap() {
@@ -283,6 +284,49 @@ installed_formula_version() {
 # Refreshes the run-scoped snapshot of outdated packages used by deps_aged().
 # Call once at startup and again after any real upgrade/install, not before
 # every dependency check — brew outdated is not free to run repeatedly.
+# scan_broken_linkage [FORMULA...]: fill _BROKEN from `brew linkage --test`,
+# for every installed formula when none is named (3 s for 250 from brew's
+# linkage cache, 35 s cold). A dependency upgraded outside this script (brew
+# install, brew bundle) can bump the dylib a formula links against, and that
+# formula fails to start until it is rebuilt. x265 4.3 left ffmpeg and
+# libheif broken from 2026-09-08 until 2026-12-01, unnoticed.
+scan_broken_linkage() {
+  _BROKEN=()
+  local -a pkgs=("$@")
+  ((${#pkgs[@]})) || mapfile -t pkgs < <(brew list --formula 2>/dev/null)
+  ((${#pkgs[@]})) || return 0
+  # brew names each formula only when it checks several
+  local line pkg="" lib in_broken=0
+  ((${#pkgs[@]} == 1)) && pkg=${pkgs[0]}
+  while IFS= read -r line; do
+    case $line in
+    "==> Checking "*" linkage")
+      pkg=${line#==> Checking }
+      pkg=${pkg% linkage}
+      in_broken=0
+      ;;
+    "Broken dependencies:"* | "Missing libraries:"*) in_broken=1 ;;
+    "  "*)
+      if ((in_broken)) && [[ -n $pkg ]]; then
+        lib=${line#"${line%%[![:space:]]*}"}
+        lib=${lib%% (*}
+        _BROKEN[$pkg]+="${_BROKEN[$pkg]:+ }${lib##*/}"
+      fi
+      ;;
+    *) in_broken=0 ;;
+    esac
+  done < <(brew linkage --test "${pkgs[@]}" 2>/dev/null)
+}
+
+# pinned_formulas: the pinned formulas, one per line, as a real run would see
+# them: --dry-run leaves pinned what unpin_if_aged would have unpinned.
+pinned_formulas() {
+  local p
+  while IFS= read -r p; do
+    [[ -n $p && ! -v _DRY_UNPINNED[$p] ]] && printf '%s\n' "$p"
+  done < <(brew list --pinned 2>/dev/null)
+}
+
 refresh_outdated_cache() {
   _OUTDATED=()
   local p
@@ -379,6 +423,13 @@ dependents_ready() {
   mapfile -t dependents < <(brew uses --installed --formula "$pkg" 2>/dev/null)
   for dep in "${dependents[@]}"; do
     [[ -v _OUTDATED[$dep] ]] || continue
+    # Holding $pkg back protects a dependent that works; one already missing
+    # a library has nothing left to protect, and waiting on it can keep both
+    # stuck (its own upgrade may need $pkg's)
+    if [[ -v _BROKEN[$dep] ]]; then
+      _info "dependent $dep: already broken (missing ${_BROKEN[$dep]}) — not holding back $pkg" "   "
+      continue
+    fi
     _info "dependent $dep: not aged into its own upgrade yet — holding back $pkg to avoid breaking it" "   "
     rc=1
   done
@@ -662,7 +713,7 @@ upgrade_if_aged() {
     local blocked_by
     blocked_by=$(comm -12 \
       <(brew deps "$formula_name" 2>/dev/null | sort) \
-      <(brew list --pinned 2>/dev/null | sort) |
+      <(pinned_formulas | sort) |
       paste -sd' ' -)
     if [[ -n $blocked_by ]]; then
       _info "$label: skipping fallback — pinned dependencies: $blocked_by (wait for them to age)"
@@ -808,6 +859,15 @@ while IFS= read -r _p; do
   [[ -n $_p && ! -v _DRY_UNPINNED[$_p] ]] && _PINNED[$_p]=1
 done < <(brew list --pinned 2>/dev/null)
 
+# Before the upgrades: dependents_ready lets a broken dependent through
+_title "Linkage"
+scan_broken_linkage
+if ((${#_BROKEN[@]})); then
+  _info "${#_BROKEN[@]} installed formula(s) missing a library: ${!_BROKEN[*]}"
+else
+  _ok "every installed formula finds its libraries"
+fi
+
 _title "Formulas"
 mapfile -t formulas < <(brew outdated --formula --quiet)
 for pkg in "${formulas[@]}"; do
@@ -848,6 +908,17 @@ else
     _warn "brew cleanup failed"
     ((_WARNED++))
   }
+fi
+
+# What this run did not fix: an upgrade or relink above may have rebuilt some
+if ((${#_BROKEN[@]})); then
+  _title "Still broken"
+  scan_broken_linkage "${!_BROKEN[@]}"
+  for _p in "${!_BROKEN[@]}"; do
+    _warn "$_p: missing ${_BROKEN[$_p]} — it fails to start until rebuilt"
+    _hint "rebuild it now, ahead of the age gate, with" "brew reinstall $_p"
+    ((_WARNED++))
+  done
 fi
 
 _title "Summary"

@@ -22,7 +22,6 @@ declare -gA OSV_PACKAGES=(
   [difftastic]="crates.io:difftastic"
   [dua]="crates.io:dua-cli"
   ["dua-cli"]="crates.io:dua-cli"
-  [dust]="crates.io:du-dust"
   [eza]="crates.io:eza"
   [fd]="crates.io:fd-find"
   [grex]="crates.io:grex"

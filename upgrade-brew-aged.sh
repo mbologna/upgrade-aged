@@ -601,6 +601,10 @@ upgrade_if_aged() {
   # Sanity-check: verify the formula file at HEAD actually matches brew's reported version.
   # If it doesn't (e.g. ruby_source_path is stale / points to a legacy cask file),
   # our commit history walk would find wrong versions — skip fallback entirely.
+  # A HEAD a release AHEAD of brew's version is fine: brew's index lags a
+  # formula that releases every few days (mise: 2026.12.7 at HEAD, 2026.12.6
+  # in the index), and the walk below reads only aged commits. Skipping it
+  # kept mise on 2026.8.10 from August to December.
   local head_sha
   head_sha=$(jq -er '.[0].sha' <<<"$commits_json") || {
     _warn "$label: empty commit history, skipping"
@@ -616,7 +620,7 @@ upgrade_if_aged() {
   head_ver=$(extract_formula_version <<<"$RAW_BODY" 2>/dev/null)
   # Only skip if we successfully extracted a version AND it disagrees with brew info.
   # If extraction failed (empty), treat as inconclusive and proceed.
-  if [[ -n $head_ver && $head_ver != "$latest_version" ]]; then
+  if [[ -n $head_ver && $head_ver != "$latest_version" ]] && ! version_lt "$latest_version" "$head_ver"; then
     _info "$label: ruby_source_path version mismatch (got ${head_ver}, expected ${latest_version}) — skipping fallback"
     ((_SKIPPED++))
     return

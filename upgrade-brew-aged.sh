@@ -36,7 +36,7 @@ Options:
 
 Environment variables:
   MIN_AGE_DAYS       Minimum age in days before upgrading (default: 14)
-  MAX_COMMITS_BACK   Number of past commits to search for an aged version (default: 10)
+  MAX_COMMITS_BACK   Number of past commits to search for an aged version (default: 50)
   GITHUB_TOKEN       GitHub token (default: the gh CLI login)
 EOF
   exit 0
@@ -73,7 +73,9 @@ _require brew jq
 # MAX_COMMITS_BACK commits and installs from the most recent aged one (n-1, n-2, …).
 
 MIN_AGE_DAYS=${MIN_AGE_DAYS:-14}
-MAX_COMMITS_BACK=${MAX_COMMITS_BACK:-10}
+# 50, not 10: mise's formula takes about 20 commits in 14 days, so 10 never
+# reached an aged version and kept mise on 2026.11.14 into late December.
+MAX_COMMITS_BACK=${MAX_COMMITS_BACK:-50}
 NOW=$(date +%s)
 
 # Since Homebrew 6.0 a plain `brew outdated`/`brew upgrade` also lists an
@@ -886,9 +888,24 @@ upgrade_if_aged() {
   local before
   before=$(installed_versions)
   # Casks need --force: the same token is already installed (from another
-  # tap), and Homebrew otherwise refuses to install over it.
-  if brew install ${is_cask:+--cask --force} "${AGED_TAP_NAME}/${formula_name}" </dev/null; then
-    if [[ -z $is_cask ]]; then brew pin "$formula_name" 2>/dev/null || true; fi
+  # tap), and Homebrew otherwise refuses to install over it. .zshenv's
+  # HOMEBREW_NO_INSTALL_UPGRADE=1 would still make that install do nothing,
+  # exit 0 and print nothing, since the cask is installed and outdated: the
+  # fallbacks counted on 2026-12-22 left rustdesk and antigravity-cli where
+  # they were. A formula was uninstalled above, so it is not affected.
+  if env -u HOMEBREW_NO_INSTALL_UPGRADE brew install ${is_cask:+--cask --force} "${AGED_TAP_NAME}/${formula_name}" </dev/null; then
+    if [[ -n $is_cask ]]; then
+      local now_version
+      now_version=$(brew list --cask --versions "$formula_name" 2>/dev/null | awk '{print $2}')
+      if [[ $now_version != "$aged_version" ]]; then
+        _err "$label: the install reported success but left v${now_version:-?} in place of v${aged_version}"
+        ((_FAILED++))
+        rm -f "$tap_file"
+        return
+      fi
+    else
+      brew pin "$formula_name" 2>/dev/null || true
+    fi
     ((_FALLBACK_INSTALLED++))
     refresh_outdated_cache
     relink_dependents "$pkg" "$is_cask"

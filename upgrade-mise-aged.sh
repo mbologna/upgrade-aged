@@ -139,9 +139,11 @@ do_upgrade() {
 
 # Copies the live lock back to this machine's chezmoi source lock, so the
 # next apply doesn't revert it, and commits it. Never when the source also
-# moved (LOCK_STATE both): that would undo another machine's upgrade.
+# moved (LOCK_STATE both): that would undo another machine's upgrade; nor
+# over an unresolved conflict in the source, which the commit would record.
 sync_lock_back() {
-  [[ -n $LOCK_SRC && -f $MISE_LOCK_LIVE && $LOCK_STATE != both ]] || return 0
+  [[ -n $LOCK_SRC && -f $MISE_LOCK_LIVE ]] || return 0
+  [[ $LOCK_STATE != both && $LOCK_STATE != source-conflict ]] || return 0
   if [[ -f $LOCK_SRC ]] && cmp -s "$MISE_LOCK_LIVE" "$LOCK_SRC"; then
     return 0
   fi
@@ -166,7 +168,7 @@ has_release_dates() {
 LOCK_SRC=$(mise_lock_source)
 LOCK_STATE=$(mise_lock_state "$LOCK_SRC")
 case $LOCK_STATE in
-missing | source)
+missing | source | live-conflict)
   if ((DRY_RUN)); then
     _info "[dry-run] would update mise.lock from the chezmoi source"
   else
@@ -176,6 +178,10 @@ missing | source)
 both)
   _warn "mise.lock changed both here and in the chezmoi source: upgrading, but not syncing it back"
   _hint "run" "MISE_LOCK_FORCE_SYNC=1 chezmoi apply" "to take the source's, then re-run"
+  ;;
+source-conflict)
+  _warn "mise.lock in the chezmoi source has unresolved conflict markers: upgrading, but not syncing it back"
+  _hint "resolve" "$LOCK_SRC" "then re-run"
   ;;
 esac
 

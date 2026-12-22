@@ -4,7 +4,8 @@
 # topgrade's mas step is disabled, because both install every update the day
 # it ships. For each app `mas outdated` lists, the iTunes Lookup API gives
 # the release date of the version the App Store serves
-# (currentVersionReleaseDate); the app upgrades only once that is old enough.
+# (currentVersionReleaseDate), or `mas info` when the lookup answers for
+# another version; the app upgrades only once that is old enough.
 # The App Store serves only its newest version, so there is no older aged
 # version to fall back to: a young release waits. No CVE bypass: OSV.dev has
 # no ecosystem for App Store apps.
@@ -70,18 +71,33 @@ _require mas jq curl
 # Summary counters printed at the end of the run.
 declare -i _UPGRADED=0 _SKIPPED=0 _WARNED=0 _FAILED=0
 
+# Prints "version<TAB>age in days" from an App Store record on stdin (an
+# object with version and currentVersionReleaseDate); returns 1 without one.
+release_age() {
+  jq -er --argjson now "$(date +%s)" '
+    select(.version and .currentVersionReleaseDate)
+    | [.version,
+       ((($now - (.currentVersionReleaseDate | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)) / 86400) | floor)]
+    | @tsv'
+}
+
 # Prints "version<TAB>age in days" of the release the App Store serves for
 # app id $1, from the iTunes Lookup API; returns 1 when the lookup fails or
 # does not know the app.
 store_release() {
   local body
   body=$(curl -sf --max-time 10 "https://itunes.apple.com/lookup?id=$1") || return 1
-  jq -er --argjson now "$(date +%s)" '
-    .results[0] // empty
-    | select(.version and .currentVersionReleaseDate)
-    | [.version,
-       ((($now - (.currentVersionReleaseDate | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)) / 86400) | floor)]
-    | @tsv' <<<"$body"
+  jq -c '.results[0] // empty' <<<"$body" | release_age
+}
+
+# The same from `mas info`, which reads the Mac App Store. The lookup API
+# answers for the iPhone app when a universal purchase shares one id between
+# the two: Toggl Track's id gave 6.20.0 while mas offered 10.18.1, so the app
+# was skipped on every run.
+mas_release() {
+  local body
+  body=$(mas info --json "$1" 2>/dev/null) || return 1
+  release_age <<<"$body"
 }
 
 # Runs (or previews, under --dry-run) the update of app id $1 ($2 its name).
@@ -126,7 +142,12 @@ while IFS=$'\t' read -r id name installed latest; do
   IFS=$'\t' read -r store_version age_days <<<"$release"
 
   # The date belongs to the version the lookup returns: if that is not the
-  # version mas would install, it says nothing about it.
+  # version mas would install, it says nothing about it, and mas's own
+  # record is asked instead.
+  if [[ $store_version != "$latest" ]] && release=$(mas_release "$id"); then
+    IFS=$'\t' read -r mas_version mas_age <<<"$release"
+    [[ $mas_version == "$latest" ]] && store_version=$mas_version age_days=$mas_age
+  fi
   if [[ $store_version != "$latest" ]]; then
     _warn "$name: App Store lookup reports v${store_version}, mas offers v${latest} — skipping"
     ((_WARNED++))

@@ -24,10 +24,20 @@ mise_lock_source() {
   [[ -z $name ]] || printf '%s/private_dot_config/mise/%s\n' "$dir" "$name"
 }
 
+# True when lock $1 holds git conflict markers. A `git stash pop` that
+# conflicted on the source lock left them in the working tree, the sync
+# hook copied that to the live lock, and every mise command then ignored
+# the lock with a TOML parse warning. A lock with markers is never copied.
+mise_lock_conflicted() {
+  grep -Eq '^(<{7}|\|{7}|={7}|>{7})( |$)' "$1" 2>/dev/null
+}
+
 # Prints how the live lock relates to source lock $1:
 #   none     no source lock for this machine
 #   new      source path known but no file yet (the first machine of a set)
+#   source-conflict  the source lock holds conflict markers: copy nothing
 #   missing  no live lock
+#   live-conflict    the live lock holds conflict markers: take the source's
 #   equal    in step
 #   source   only the source moved since the last sync (a pull)
 #   live     only the live lock moved (an upgrade here)
@@ -38,8 +48,12 @@ mise_lock_state() {
     echo none
   elif [[ ! -f $src ]]; then
     echo new
+  elif mise_lock_conflicted "$src"; then
+    echo source-conflict
   elif [[ ! -f $MISE_LOCK_LIVE ]]; then
     echo missing
+  elif mise_lock_conflicted "$MISE_LOCK_LIVE"; then
+    echo live-conflict
   elif cmp -s "$src" "$MISE_LOCK_LIVE"; then
     echo equal
   elif [[ -f $MISE_LOCK_BASE ]] && cmp -s "$MISE_LOCK_LIVE" "$MISE_LOCK_BASE"; then
@@ -51,17 +65,21 @@ mise_lock_state() {
   fi
 }
 
-# Record lock $1 as the base of the next comparison.
+# Record lock $1 as the base of the next comparison. Like pull and push,
+# refuses a lock with conflict markers.
 mise_lock_mark() {
+  ! mise_lock_conflicted "$1" || return 1
   mkdir -p "${MISE_LOCK_BASE%/*}" && cp "$1" "$MISE_LOCK_BASE"
 }
 
 # Source $1 → live, then mark.
 mise_lock_pull() {
+  ! mise_lock_conflicted "$1" || return 1
   mkdir -p "${MISE_LOCK_LIVE%/*}" && cp "$1" "$MISE_LOCK_LIVE" && mise_lock_mark "$1"
 }
 
 # Live → source $1, then mark.
 mise_lock_push() {
+  ! mise_lock_conflicted "$MISE_LOCK_LIVE" || return 1
   cp "$MISE_LOCK_LIVE" "$1" && mise_lock_mark "$1"
 }

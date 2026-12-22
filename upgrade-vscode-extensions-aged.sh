@@ -147,9 +147,9 @@ query=$(jq -Rn '[inputs | select(length > 0) | split("@")[0]]
 answer=$(curl -fsS --max-time 60 -X POST "$MARKETPLACE" \
   -H 'Accept: application/json;api-version=7.2-preview.1' \
   -H 'Content-Type: application/json' --data "$query") || {
-    _err "the Marketplace query failed"
-    exit 1
-  }
+  _err "the Marketplace query failed"
+  exit 1
+}
 cutoff=$(($(date +%s) - MIN_AGE_DAYS * 86400))
 declare -A eligible=()
 while IFS=$'\t' read -r id version; do

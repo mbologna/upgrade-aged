@@ -25,7 +25,9 @@ GitHub API calls use the gh CLI login (or GITHUB_TOKEN) for 5000 req/hr, not 60.
 A package whose installed version has a known CVE (see OSV_PACKAGES in
 lib/osv-check.sh) bypasses the age gate immediately. A package is also held
 back if any of its outdated dependencies haven't aged yet, even once its own
-version has. Ends with brew autoremove and brew cleanup.
+version has, and while upgrading it or a library brew upgrades with it would
+strand an outdated installed dependent. Fails if a formula lost a library
+during the run. Ends with brew autoremove and brew cleanup.
 
 Options:
   --dry-run    Print what would be upgraded without making any changes:
@@ -98,6 +100,8 @@ declare -A _RELINKED=()     # dependents already reinstalled this run, by relink
 declare -A _CVE=()          # OSV answers by pkg@version, so no package is queried twice
 declare -A _RAW=()          # formula files by repo/sha/path, so no file is fetched twice
 declare -A _BROKEN=()       # installed formulas missing a library, by scan_broken_linkage: the libraries
+declare -A _DEPS=()         # brew deps output by package, by formula_deps
+declare -a DEPS=()          # formula_deps' answer
 declare -i _UPGRADED=0 _CVE_BYPASSED=0 _FALLBACK_INSTALLED=0 _UNPINNED=0 _SKIPPED=0 _WARNED=0 _FAILED=0
 
 setup_aged_tap() {
@@ -247,22 +251,67 @@ version_lt() {
   [[ $a != "$b" && $(printf '%s\n' "$a" "$b" | sort -V | head -n1) == "$a" ]]
 }
 
+# Prints "name version..." for every installed formula, one per line.
+installed_versions() {
+  brew list --formula --versions 2>/dev/null
+}
+
+# relink_pulled_in PKG BEFORE: rebuilds the installed dependents left
+# missing a library by the dependencies the brew command just run upgraded
+# along with PKG: every formula other than PKG it installed or changed
+# (BEFORE is installed_versions from before it). dependents_ready let PKG
+# through only if none of their outdated dependents was left behind, so
+# this is the safety net; an up-to-date dependent's bottle was built against
+# the new library already, so only one that fails `brew linkage --test` is
+# rebuilt, not every dependent (openssl has dozens).
+relink_pulled_in() {
+  local pkg="$1" before="$2" name
+  local -a changed=() dependents=()
+  while IFS= read -r name; do
+    [[ -n $name && $name != "$pkg" ]] && changed+=("$name")
+  done < <(comm -13 <(sort <<<"$before") <(installed_versions | sort) | cut -d' ' -f1)
+  # Each was just built against the others: none needs a reinstall as
+  # another's dependent
+  _RELINKED[$pkg]=1
+  for name in "${changed[@]}"; do _RELINKED[$name]=1; done
+  ((${#changed[@]})) || return 0
+  local -A seen=()
+  local dep
+  for name in "${changed[@]}"; do
+    while IFS= read -r dep; do
+      [[ -n $dep && ! -v _RELINKED[$dep] && ! -v seen[$dep] ]] || continue
+      seen[$dep]=1
+      dependents+=("$dep")
+    done < <(brew uses --installed --formula "$name" 2>/dev/null)
+  done
+  ((${#dependents[@]})) || return 0
+  scan_broken_linkage "${dependents[@]}"
+  for name in "${changed[@]}"; do
+    _info "$name: upgraded along with $pkg — rebuilding any dependent it left without a library" "   "
+    relink_dependents "$name" "" broken
+  done
+}
+
 # Runs (or previews, under --dry-run) the upgrade of $pkg, then relinks its
-# dependents. On success increments the counter named by $3.
+# dependents and those of each dependency upgraded with it. On success
+# increments the counter named by $3.
 brew_upgrade() {
-  local pkg="$1" is_cask="$2"
+  local pkg="$1" is_cask="$2" before=""
   local -n counter="$3"
   if ((DRY_RUN)); then
     _info "[dry-run] would run: brew upgrade ${is_cask:+--cask }$pkg" "   "
-  elif HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew upgrade ${is_cask:+--cask} "$pkg" </dev/null; then
-    refresh_outdated_cache
   else
-    _err "$pkg${is_cask:+ (cask)}: upgrade failed"
-    ((_FAILED++))
-    return 1
+    before=$(installed_versions)
+    if ! HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew upgrade ${is_cask:+--cask} "$pkg" </dev/null; then
+      _err "$pkg${is_cask:+ (cask)}: upgrade failed"
+      ((_FAILED++))
+      return 1
+    fi
+    refresh_outdated_cache
   fi
   ((counter++))
   relink_dependents "$pkg" "$is_cask"
+  ((DRY_RUN)) || relink_pulled_in "$pkg" "$before"
 }
 
 # Returns 0 if OSV.dev lists a vulnerability for package $1 at version $2
@@ -286,17 +335,23 @@ installed_formula_version() {
 # every dependency check — brew outdated is not free to run repeatedly.
 # scan_broken_linkage [FORMULA...]: fill _BROKEN from `brew linkage --test`,
 # for every installed formula when none is named (3 s for 250 from brew's
-# linkage cache, 35 s cold). A dependency upgraded outside this script (brew
-# install, brew bundle) can bump the dylib a formula links against, and that
-# formula fails to start until it is rebuilt. x265 4.3 left ffmpeg and
+# linkage cache, 35 s cold); naming some updates only their entries. A
+# dependency upgraded outside this script (brew install, brew bundle) can
+# bump the dylib a formula links against, and that formula fails to start
+# until it is rebuilt. x265 4.3 left ffmpeg and
 # libheif broken from 2026-09-08 until 2026-12-01, unnoticed.
 scan_broken_linkage() {
-  _BROKEN=()
   local -a pkgs=("$@")
-  ((${#pkgs[@]})) || mapfile -t pkgs < <(brew list --formula 2>/dev/null)
+  local line pkg="" lib in_broken=0
+  if ((${#pkgs[@]})); then
+    for pkg in "${pkgs[@]}"; do unset "_BROKEN[$pkg]"; done
+    pkg=""
+  else
+    _BROKEN=()
+    mapfile -t pkgs < <(brew list --formula 2>/dev/null)
+  fi
   ((${#pkgs[@]})) || return 0
   # brew names each formula only when it checks several
-  local line pkg="" lib in_broken=0
   ((${#pkgs[@]} == 1)) && pkg=${pkgs[0]}
   while IFS= read -r line; do
     case $line in
@@ -333,6 +388,17 @@ refresh_outdated_cache() {
   while IFS= read -r p; do [[ -n $p ]] && _OUTDATED[$p]=1; done < <(brew outdated --quiet 2>/dev/null)
 }
 
+# Sets DEPS to the transitive dependencies of formula $1 (a cask's when $2
+# is set), memoized for the run: the tap's files do not change after brew
+# update, and deps_aged and dependents_ready both ask for most packages.
+# Call it directly, not in $(...) or <(...), or the cache is lost.
+formula_deps() {
+  local key="${2:+cask:}$1"
+  [[ -v _DEPS[$key] ]] || _DEPS[$key]=$(brew deps ${2:+--cask} "$1" 2>/dev/null)
+  DEPS=()
+  [[ -z ${_DEPS[$key]} ]] || mapfile -t DEPS <<<"${_DEPS[$key]}"
+}
+
 # Returns 0 if all outdated transitive dependencies of $pkg have aged enough
 # (or carry a CVE in their installed version). Prints an info line for each
 # blocking dep and returns 1 if any dep would be pulled in too early, is
@@ -344,11 +410,8 @@ deps_aged() {
 
   ((${#_OUTDATED[@]})) || return 0
 
-  if [[ -n $is_cask ]]; then
-    mapfile -t dep_list < <(brew deps --cask "$pkg" 2>/dev/null)
-  else
-    mapfile -t dep_list < <(brew deps "$pkg" 2>/dev/null)
-  fi
+  formula_deps "$pkg" "$is_cask"
+  dep_list=("${DEPS[@]}")
   [[ ${#dep_list[@]} -eq 0 ]] && return 0
 
   for dep in "${dep_list[@]}"; do
@@ -413,25 +476,52 @@ provides_shared_libs() {
 # for how that used to happen with x265 → ffmpeg). A formula that ships no
 # shared library strands nothing, so its dependents never hold it back: tmux
 # used to wait weeks on tmuxinator, which waited on a young ruby.
+#
+# The same holds for each outdated, unpinned dependency of $pkg (a cask's
+# formula dependencies too): `brew upgrade` and `brew install` upgrade those
+# along with it, so they are libraries changing in this step as much as
+# $pkg is. An aged fallback of git-delta pulled llhttp 9.5.0 in on
+# 2026-12-22; libgit2 and node, both held back by the gate, still linked
+# libllhttp.9.4.dylib and stopped starting, and node took every tool run by
+# it with them. A dependent that is itself part of the step ($pkg, or
+# another dependency upgraded with it) is rebuilt with it, so it holds
+# nothing back; a pinned dependency is never upgraded by brew.
 dependents_ready() {
   local pkg="$1" is_cask="${2:-}"
-  [[ -n $is_cask ]] && return 0 # nothing installed links against a cask here
   ((${#_OUTDATED[@]})) || return 0
-  provides_shared_libs "$pkg" || return 0
 
-  local dependents rc=0
-  mapfile -t dependents < <(brew uses --installed --formula "$pkg" 2>/dev/null)
-  for dep in "${dependents[@]}"; do
-    [[ -v _OUTDATED[$dep] ]] || continue
-    # Holding $pkg back protects a dependent that works; one already missing
-    # a library has nothing left to protect, and waiting on it can keep both
-    # stuck (its own upgrade may need $pkg's)
-    if [[ -v _BROKEN[$dep] ]]; then
-      _info "dependent $dep: already broken (missing ${_BROKEN[$dep]}) — not holding back $pkg" "   "
-      continue
-    fi
-    _info "dependent $dep: not aged into its own upgrade yet — holding back $pkg to avoid breaking it" "   "
-    rc=1
+  # The step: $pkg and the dependencies brew would upgrade with it. A cask
+  # is not a library anything installed here links against.
+  local -A step=([$pkg]=1)
+  local -a libs=()
+  [[ -z $is_cask ]] && libs=("$pkg")
+  local d
+  formula_deps "$pkg" "$is_cask"
+  for d in "${DEPS[@]}"; do
+    [[ -v _OUTDATED[$d] && ! -v _PINNED[$d] ]] || continue
+    step[$d]=1
+    libs+=("$d")
+  done
+
+  local lib dep rc=0 via
+  local -a dependents
+  for lib in "${libs[@]}"; do
+    provides_shared_libs "$lib" || continue
+    via=""
+    [[ $lib != "$pkg" ]] && via=" of $lib (upgraded with $pkg)"
+    mapfile -t dependents < <(brew uses --installed --formula "$lib" 2>/dev/null)
+    for dep in "${dependents[@]}"; do
+      [[ -v _OUTDATED[$dep] && ! -v step[$dep] ]] || continue
+      # Holding $pkg back protects a dependent that works; one already missing
+      # a library has nothing left to protect, and waiting on it can keep both
+      # stuck (its own upgrade may need $lib's)
+      if [[ -v _BROKEN[$dep] ]]; then
+        _info "dependent $dep$via: already broken (missing ${_BROKEN[$dep]}) — not holding back $pkg" "   "
+        continue
+      fi
+      _info "dependent $dep$via: not aged into its own upgrade yet — holding back $pkg to avoid breaking it" "   "
+      rc=1
+    done
   done
 
   return $rc
@@ -452,7 +542,7 @@ fetch_commits() {
 # hasn't aged into its own upgrade yet is left pointing at a .dylib file that
 # no longer exists until something rebuilds it. De-duped via _RELINKED so a
 # shared dependent isn't processed twice in one run and so recursion can't
-# loop.
+# loop. With $3 set, only the dependents _BROKEN lists (relink_pulled_in).
 #
 # IMPORTANT: a bare `brew reinstall $dep` always installs whatever version is
 # currently latest in the tap — homebrew-core formulae aren't multi-version,
@@ -470,13 +560,14 @@ fetch_commits() {
 # still broken) rather than bypassing its age gate — it will pick up the fix
 # on its own next aged upgrade.
 relink_dependents() {
-  local pkg="$1" is_cask="${2:-}"
+  local pkg="$1" is_cask="${2:-}" only_broken="${3:-}"
   [[ -n $is_cask ]] && return # casks don't have compiled dependents here
 
   local dependents
   mapfile -t dependents < <(brew uses --installed --formula "$pkg" 2>/dev/null)
   for dep in "${dependents[@]}"; do
     [[ -v _RELINKED[$dep] ]] && continue
+    [[ -n $only_broken && ! -v _BROKEN[$dep] ]] && continue
     _RELINKED[$dep]=1
 
     if [[ -v _OUTDATED[$dep] ]]; then
@@ -725,6 +816,26 @@ upgrade_if_aged() {
       ((_SKIPPED++))
       return
     fi
+  fi
+
+  # Installing the aged file upgrades its outdated dependencies just as
+  # `brew upgrade` does, so the same two rules apply: they must have aged,
+  # and no outdated installed dependent of theirs may be left behind. The
+  # fallback used to check neither (git-delta brought llhttp on 2026-12-22).
+  if ! deps_aged "$pkg" "$is_cask"; then
+    _info "$label: skipping fallback — unaged dependencies (wait for them to age)"
+    rm -f "$tap_file"
+    ((_SKIPPED++))
+    return
+  fi
+  if ! dependents_ready "$pkg" "$is_cask"; then
+    _info "$label: skipping fallback — a dependency it upgrades has an unaged installed dependent"
+    rm -f "$tap_file"
+    ((_SKIPPED++))
+    return
+  fi
+
+  if [[ -z $is_cask ]]; then
     fetch_aged "$label" "$formula_name" "" || {
       rm -f "$tap_file"
       ((_FAILED++))
@@ -772,6 +883,8 @@ upgrade_if_aged() {
   fi
 
   _info "$label: installing v${aged_version} (${aged_age_days}d old)"
+  local before
+  before=$(installed_versions)
   # Casks need --force: the same token is already installed (from another
   # tap), and Homebrew otherwise refuses to install over it.
   if brew install ${is_cask:+--cask --force} "${AGED_TAP_NAME}/${formula_name}" </dev/null; then
@@ -779,6 +892,7 @@ upgrade_if_aged() {
     ((_FALLBACK_INSTALLED++))
     refresh_outdated_cache
     relink_dependents "$pkg" "$is_cask"
+    relink_pulled_in "$pkg" "$before"
   else
     _err "$label: fallback install failed"
     ((_FAILED++))
@@ -866,6 +980,9 @@ done < <(brew list --pinned 2>/dev/null)
 # Before the upgrades: dependents_ready lets a broken dependent through
 _title "Linkage"
 scan_broken_linkage
+# What was broken before this run, to tell from what it breaks (the summary)
+declare -A _BROKEN_BEFORE=()
+for _p in "${!_BROKEN[@]}"; do _BROKEN_BEFORE[$_p]=${_BROKEN[$_p]}; done
 if ((${#_BROKEN[@]})); then
   _info "${#_BROKEN[@]} installed formula(s) missing a library: ${!_BROKEN[*]}"
 else
@@ -914,14 +1031,32 @@ else
   }
 fi
 
-# What this run did not fix: an upgrade or relink above may have rebuilt some
+# rebuild_command FORMULA: the command that rebuilds a formula missing a
+# library. brew reinstall refuses a pinned formula, and installs the latest
+# version (of an outdated one too), which needs the latest of each pinned
+# dependency: unpin those first.
+rebuild_command() {
+  local pkg="$1" pinned
+  formula_deps "$pkg"
+  pinned=$(comm -12 <(printf '%s\n' "$pkg" "${DEPS[@]}" | sort -u) <(pinned_formulas | sort) | paste -sd' ' -)
+  echo "${pinned:+brew unpin $pinned && }brew reinstall $pkg"
+}
+
+# Every installed formula again: an upgrade or relink above may have rebuilt
+# one that was broken, and none of them may have broken another. One broken
+# by this run fails it, so topgrade reports the step.
+scan_broken_linkage
 if ((${#_BROKEN[@]})); then
   _title "Still broken"
-  scan_broken_linkage "${!_BROKEN[@]}"
   for _p in "${!_BROKEN[@]}"; do
-    _warn "$_p: missing ${_BROKEN[$_p]} — it fails to start until rebuilt"
-    _hint "rebuild it now, ahead of the age gate, with" "brew reinstall $_p"
-    ((_WARNED++))
+    if [[ -v _BROKEN_BEFORE[$_p] ]]; then
+      _warn "$_p: missing ${_BROKEN[$_p]} — it fails to start until rebuilt"
+      ((_WARNED++))
+    else
+      _err "$_p: missing ${_BROKEN[$_p]} since this run — it fails to start until rebuilt"
+      ((_FAILED++))
+    fi
+    _hint "rebuild it now, ahead of the age gate, with" "$(rebuild_command "$_p")"
   done
 fi
 

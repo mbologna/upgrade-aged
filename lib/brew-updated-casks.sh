@@ -15,4 +15,4 @@
 #                      (run_onchange_after_37-jetbrains)
 #   visual-studio-code "update.mode": "none" (vscode/settings.jsonc)
 #   zed                "auto_update": false (zed/settings.jsonc)
-BREW_UPDATED_CASKS=(appcleaner darkmodebuddy dbeaver-community gcloud-cli ghostty goland iina intellij-idea keepingyouawake keka monitorcontrol netnewswire pycharm sourcetree supremo telegram tunnelblick visual-studio-code zed)
+BREW_UPDATED_CASKS=(appcleaner claude-usage-tracker darkmodebuddy dbeaver-community gcloud-cli ghostty goland iina intellij-idea keepingyouawake keka monitorcontrol netnewswire pycharm sourcetree supremo telegram tunnelblick visual-studio-code zed)
